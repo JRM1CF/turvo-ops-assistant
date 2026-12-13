@@ -1,0 +1,12 @@
+# Look and feel. This file is safe to upload to GitHub (unlike secrets.toml,
+# which sits in the same folder and must never be uploaded).
+[theme]
+primaryColor = "#2B72BA"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFontSizes = ["2rem", "1.5rem", "1.25rem", "1.1rem", "1rem", "0.9rem"]
+headingFontWeights = [700, 650, 600, 600, 600, 600]
+baseRadius = "0.6rem"
+
+[theme.dark]
+primaryColor = "#4292DD"
