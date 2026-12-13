@@ -1,35 +1,46 @@
 """
-Turvo API Client — Read-Only
+Turvo API Client - Read-Only
 
-Wraps Turvo's Public API (OpenAPI spec: turvo_spec.json) for READ-ONLY access.
-Enforces read-only in three layers:
-  1. OAuth token is requested with scope="read" only (Turvo-side enforcement —
-     even if this code had a bug, Turvo's API will reject write calls with this token).
-  2. This client only implements HTTP GET. There is no method anywhere in this
-     file that issues POST/PUT/PATCH/DELETE.
-  3. All endpoint wrappers are generated from turvo_get_endpoints.json, which
-     contains ONLY the GET operations extracted from Turvo's OpenAPI spec.
+IMPORTANT: Turvo does NOT enforce read-only access for API users. Every Turvo
+user with API access must be a super admin, and Turvo ignores the "scope=read"
+on the login request (tested in sandbox: a read-scoped token created a task).
+So this file is the ONLY thing keeping the integration read-only, and it does
+that with a gatekeeper that sits under every request this client sends:
 
-Credentials are read from environment variables (via .env / python-dotenv).
-They are never hardcoded, logged, or printed.
+  - The one write-style request allowed is the login request (POST /oauth/token),
+    which only fetches an access token and changes no data.
+  - Every other request must be a GET (a lookup) to one of the read endpoints
+    listed in turvo_endpoints_registry.py (minus BLOCKED_ENDPOINTS). Anything else - POST, PUT, PATCH,
+    DELETE, an unknown address, or any server other than Turvo's - is refused
+    with ReadOnlyViolation BEFORE it leaves this computer.
 
-Setup:
-  1. Copy .env.example to .env and fill in your values.
-  2. pip install requests python-dotenv --break-system-packages
-  3. from turvo_client import TurvoClient
-     client = TurvoClient()
-     shipments = client.get("shipments/list", pageSize=10)
+Run safety_check.py before every deploy. It scans all the code for anything
+that could write to Turvo and live-tests this gatekeeper.
+
+Credentials come from environment variables (.env locally, Secrets on Streamlit
+Cloud). They are never hardcoded, logged, or printed.
 """
 
 import os
+import re
 import time
+import threading
+from urllib.parse import urlsplit
+
 import requests
 from dotenv import load_dotenv
+
+from turvo_endpoints_registry import READ_ENDPOINTS
 
 load_dotenv()
 
 PRODUCTION_URL = "https://publicapi.turvo.com/v1"
 SANDBOX_URL = "https://my-sandbox-publicapi.turvo.com/v1"
+TURVO_HOSTS = {"publicapi.turvo.com", "my-sandbox-publicapi.turvo.com"}
+TOKEN_PATH = "oauth/token"
+
+RETRY_STATUSES = {429, 500, 502, 503, 504}   # Turvo busy or hiccuping: safe to retry a lookup
+MAX_ATTEMPTS = 4
 
 
 class TurvoAuthError(Exception):
@@ -40,11 +51,81 @@ class TurvoAPIError(Exception):
     pass
 
 
+class ReadOnlyViolation(Exception):
+    """Raised when anything tries to send Turvo a request that could change data."""
+
+
+# ---------------------------------------------------------------------------
+# The gatekeeper
+# ---------------------------------------------------------------------------
+
+def _template_to_pattern(template):
+    """'/shipments/{shipmentId}' -> regex matching 'shipments/<anything but a slash>'."""
+    path = template.split("?", 1)[0].strip("/")
+    parts = []
+    for seg in path.split("/"):
+        parts.append(r"[^/]+" if re.fullmatch(r"\{\w+\}", seg) else re.escape(seg))
+    return re.compile("^" + "/".join(parts) + "$")
+
+
+# Read endpoints deliberately left off the allowlist even though they can't
+# change data: "Retrieve an API Gateway Key" returns live Turvo API key values,
+# which nobody using the app should ever be able to see.
+BLOCKED_ENDPOINTS = {"apikeys_keyname_keyName"}
+
+ALLOWED_ENDPOINTS = {k: v for k, v in READ_ENDPOINTS.items() if k not in BLOCKED_ENDPOINTS}
+ALLOWED_GET_PATTERNS = [_template_to_pattern(meta["path"]) for meta in ALLOWED_ENDPOINTS.values()]
+
+
+def check_request_allowed(method, url):
+    """Raise ReadOnlyViolation unless this request is the login or an allowlisted lookup."""
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.hostname not in TURVO_HOSTS:
+        raise ReadOnlyViolation(f"Blocked: {parts.hostname or url} is not a Turvo API address.")
+    if not parts.path.startswith("/v1/"):
+        raise ReadOnlyViolation(f"Blocked: unexpected Turvo address {parts.path}.")
+    rel = parts.path[len("/v1/"):]
+    if any(seg in ("", ".", "..") for seg in rel.split("/")):
+        raise ReadOnlyViolation(f"Blocked: malformed Turvo address {parts.path}.")
+
+    method = (method or "").upper()
+    if method == "POST" and rel == TOKEN_PATH:
+        return                                    # login: fetches a token, changes no data
+    if method != "GET":
+        raise ReadOnlyViolation(f"Blocked: {method} {parts.path}. This integration is read-only.")
+    if not any(p.match(rel) for p in ALLOWED_GET_PATTERNS):
+        raise ReadOnlyViolation(f"Blocked: GET {parts.path} is not one of the approved read endpoints.")
+
+
+class ReadOnlySession(requests.Session):
+    """A requests session that runs every outgoing request (including redirects)
+    through check_request_allowed before sending it."""
+
+    def send(self, request, **kwargs):
+        check_request_allowed(request.method, request.url)
+        return super().send(request, **kwargs)
+
+
+_local = threading.local()
+
+
+def _session():
+    """One guarded session per thread: reuses connections (faster) and stays
+    thread-safe for the parallel lookups the sync does."""
+    s = getattr(_local, "session", None)
+    if s is None:
+        s = _local.session = ReadOnlySession()
+    return s
+
+
+# ---------------------------------------------------------------------------
+# Client
+# ---------------------------------------------------------------------------
+
 class TurvoClient:
     def __init__(self, env=None):
         """
-        env: "production" or "sandbox". Defaults to TURVO_ENV env var, or "sandbox" if unset.
-        Sandbox is the safer default while you're first wiring this up.
+        env: "production" or "sandbox". Defaults to TURVO_ENV, or "sandbox" if unset.
         """
         self.client_id = os.environ.get("TURVO_CLIENT_ID")
         self.client_secret = os.environ.get("TURVO_CLIENT_SECRET")
@@ -73,32 +154,27 @@ class TurvoClient:
         self._access_token = None
         self._refresh_token = None
         self._token_expires_at = 0  # unix timestamp
+        self._token_lock = threading.Lock()
 
     # ------------------------------------------------------------------ #
     # Auth
     # ------------------------------------------------------------------ #
     def _authenticate(self):
-        """Request a new access token, scoped to READ ONLY."""
-        url = f"{self.base_url}/oauth/token"
-        params = {
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-        }
-        headers = {
-            "x-api-key": self.api_key,
-            "Content-Type": "application/json",
-        }
+        """Request a new access token. (scope=read is sent, but Turvo doesn't enforce it.)"""
+        token_url = f"{self.base_url}/{TOKEN_PATH}"
+        params = {"client_id": self.client_id, "client_secret": self.client_secret}
+        headers = {"x-api-key": self.api_key, "Content-Type": "application/json"}
         body = {
             "grant_type": "password",
             "username": self.username,
             "password": self.password,
             "client_id": self.client_id,
             "client_secret": self.client_secret,
-            "scope": "read",       # <-- read-only, enforced by Turvo itself
+            "scope": "read",
             "type": "business",
         }
 
-        resp = requests.post(url, params=params, headers=headers, json=body, timeout=30)
+        resp = _session().post(token_url, params=params, headers=headers, json=body, timeout=30)
         if resp.status_code != 200:
             raise TurvoAuthError(f"Turvo auth failed ({resp.status_code}): {resp.text}")
 
@@ -109,27 +185,23 @@ class TurvoClient:
         self._token_expires_at = time.time() + data.get("expires_in", 3600) - 60
 
     def _ensure_token(self):
-        if not self._access_token or time.time() >= self._token_expires_at:
-            self._authenticate()
+        with self._token_lock:
+            if not self._access_token or time.time() >= self._token_expires_at:
+                self._authenticate()
 
     # ------------------------------------------------------------------ #
-    # Core request — GET ONLY. No other HTTP verb is implemented here.
+    # Lookups - GET only, through the gatekeeper
     # ------------------------------------------------------------------ #
     def get(self, path, **params):
         """
-        Issue a read-only GET request to a Turvo endpoint.
+        Read-only lookup against an approved Turvo endpoint.
 
         path: endpoint path relative to base_url, e.g. "shipments/list" or "shipments/12345"
-        params: query string filters, e.g. status_eq="booked", pageSize=25
-
-        Note: Turvo filter params often contain brackets, e.g. status[eq].
-        Pass them as keyword args using double-underscore in place of brackets:
-            client.get("shipments/list", status__eq="booked")
-        This is translated to status[eq]=booked automatically.
+        params: query filters. Bracketed Turvo filters can be passed directly
+                ({"status[eq]": "covered"}) or with double underscores (status__eq="covered").
         """
         self._ensure_token()
 
-        # Translate foo__eq -> foo[eq] for Turvo's bracketed filter syntax
         translated_params = {}
         for k, v in params.items():
             if v is None:
@@ -141,20 +213,36 @@ class TurvoClient:
                 translated_params[k] = v
 
         url = f"{self.base_url}/{path.lstrip('/')}"
-        headers = {
-            "Authorization": f"Bearer {self._access_token}",
-            "x-api-key": self.api_key,
-        }
+        check_request_allowed("GET", url)   # fail fast, with a clear message, before any network call
 
-        resp = requests.get(url, headers=headers, params=translated_params, timeout=30)
+        reauthed = False
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            headers = {"Authorization": f"Bearer {self._access_token}", "x-api-key": self.api_key}
+            try:
+                resp = _session().get(url, headers=headers, params=translated_params, timeout=30)
+            except (requests.ConnectionError, requests.Timeout) as e:
+                if attempt == MAX_ATTEMPTS:
+                    raise TurvoAPIError(f"GET {path} failed: could not reach Turvo ({e})")
+                time.sleep(2 ** (attempt - 1))
+                continue
 
-        if resp.status_code == 401:
-            # token might have just expired server-side; retry once with a fresh token
-            self._authenticate()
-            headers["Authorization"] = f"Bearer {self._access_token}"
-            resp = requests.get(url, headers=headers, params=translated_params, timeout=30)
+            if resp.status_code == 401 and not reauthed:
+                # token may have just expired server-side; get a fresh one once
+                with self._token_lock:
+                    self._authenticate()
+                reauthed = True
+                continue
 
-        if resp.status_code >= 400:
-            raise TurvoAPIError(f"GET {path} failed ({resp.status_code}): {resp.text}")
+            if resp.status_code in RETRY_STATUSES and attempt < MAX_ATTEMPTS:
+                wait = 2 ** (attempt - 1)
+                retry_after = resp.headers.get("Retry-After", "")
+                if retry_after.isdigit():
+                    wait = min(int(retry_after), 30)
+                time.sleep(wait)
+                continue
 
-        return resp.json()
+            if resp.status_code >= 400:
+                raise TurvoAPIError(f"GET {path} failed ({resp.status_code}): {resp.text}")
+            return resp.json()
+
+        raise TurvoAPIError(f"GET {path} failed after {MAX_ATTEMPTS} attempts.")

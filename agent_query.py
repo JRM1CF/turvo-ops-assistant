@@ -1,18 +1,21 @@
 """
-Interactive Turvo agent — full tool-calling version.
+Interactive Turvo agent — now with TWO tools instead of one.
 
-Instead of pre-fetching a fixed set of fields, this lets Claude call ANY of
-Turvo's 47 read-only endpoints on demand, as many times as it needs, to
-answer a question. This means:
-  - It can access every field Turvo returns for any resource (shipments,
-    orders, customers, carriers, invoices, documents, exceptions, etc.) —
-    not just what we thought to pre-extract.
-  - It's future-proof: if Turvo adds fields to existing endpoints, they just
-    show up. If Turvo adds whole new read endpoints, re-run build_registry.py
-    and they become available here with no code changes.
-  - It's read-only by construction: the only tool Claude has is turvo_lookup,
-    which only ever issues GET requests (see turvo_client.py and
-    turvo_tools.py — there is no write path anywhere in this codebase).
+  1. turvo_lookup     — live Turvo API access, any of the 47 read-only
+                        endpoints. Best for a specific shipment/customer/
+                        carrier's CURRENT live status, or anything not yet
+                        synced into the warehouse.
+  2. warehouse_query   — read-only SQL against a local synced copy of
+                        shipment data (see warehouse_db.py / sync_warehouse.py).
+                        Best for broad/aggregate questions across many
+                        shipments — instant regardless of total volume,
+                        unlike turvo_lookup which needs one round trip per
+                        24 records.
+
+This two-tool split exists because Turvo hard-caps pages at 24 records:
+a live sweep across 15,000 shipments would need ~625 round trips. The
+warehouse is kept in sync by sync_warehouse.py (run --full once to seed it,
+then --incremental on a schedule, e.g. every 15-30 min via Task Scheduler).
 
 Usage:
     $env:ANTHROPIC_API_KEY = "sk-ant-..."     (PowerShell)
@@ -25,9 +28,11 @@ import os
 import sys
 import json
 import requests
+from concurrent.futures import ThreadPoolExecutor
 
 from turvo_client import TurvoClient, TurvoAuthError
 from turvo_tools import TURVO_TOOL_SCHEMA, call_turvo_resource, build_resource_catalog
+from warehouse_tool import WAREHOUSE_TOOL_SCHEMA, call_warehouse_query
 
 MAX_TOOL_ROUNDS = 15  # safety cap so a confused agent can't loop forever
 
@@ -38,9 +43,23 @@ ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 def build_system_prompt() -> str:
     catalog = build_resource_catalog()
     return (
-        "You are a logistics operations assistant with read-only access to a Turvo TMS "
-        "(Transportation Management System) via the turvo_lookup tool. Answer the "
-        "dispatcher's question as completely and accurately as possible.\n\n"
+        "You are a logistics operations assistant with access to Turvo TMS data via two "
+        "tools. Answer the dispatcher's question as completely and accurately as possible.\n\n"
+        "IMPORTANT — choosing between your two tools:\n"
+        "- warehouse_query: a local SQL database, synced periodically from Turvo (may be up "
+        "to ~30 min stale). Use this for BROAD or AGGREGATE questions — 'which carrier has "
+        "the most shipments overall', 'average rate on a lane', 'how many are Tendered right "
+        "now', totals/counts/rankings across many shipments. This is INSTANT regardless of "
+        "total shipment volume (could be 100 or 15,000+) — always prefer it over turvo_lookup "
+        "for anything spanning more than a handful of shipments.\n"
+        "- turvo_lookup: live Turvo API access. Use this for a SPECIFIC shipment/customer/"
+        "carrier's CURRENT status, or any field not present in the warehouse (the warehouse "
+        "only stores a subset of fields — see its schema). If the warehouse doesn't have "
+        "what you need, fall back to turvo_lookup.\n"
+        "- For 'is X currently happening right now' questions where staleness would matter "
+        "(e.g. 'has this shipment picked up yet'), prefer turvo_lookup for freshness. For "
+        "'what happened over the past week/month' or company-wide analysis, prefer "
+        "warehouse_query for speed.\n\n"
         "IMPORTANT — ID resolution:\n"
         "- Turvo shipments have TWO different identifiers: an internal numeric 'id' "
         "(e.g. 373412) and a human-facing 'customId' (e.g. '31483-50683'). The "
@@ -52,17 +71,28 @@ def build_system_prompt() -> str:
         "- The same pattern applies to other resources with both a name and an id (e.g. "
         "customers, carriers) — prefer filtering by id when you have it; resolve a name to "
         "an id via the resource's _list endpoint first if you only have a name.\n\n"
-        "IMPORTANT — efficiency:\n"
+        "IMPORTANT — turvo_lookup efficiency (when you do need it):\n"
         "- shipments_list already returns customer and carrier names/ids for each shipment "
-        "in the list response itself. For counting/tallying questions (e.g. 'which carrier "
-        "has the most shipments'), read carrier/customer info directly from the list results "
-        "— do NOT fetch full shipment detail (shipments_shipmentId) for every shipment just "
-        "to get a name that's already in the list.\n"
+        "in the list response itself. Do NOT fetch full shipment detail for every shipment "
+        "just to get a name that's already in the list.\n"
         "- Only fetch full shipment detail when you need something the list view doesn't "
         "have: lane/stops, ETAs, cost breakdowns, or invoice references.\n"
-        "- When paginating shipments_list or similar, increase the 'start' filter by "
-        "pageSize on each subsequent call (e.g. start=0, then start=25, then start=50) "
-        "rather than repeating the same call.\n\n"
+        "- Turvo's shipments_list has a CONFIRMED hard cap of 24 records per page — "
+        "requesting a larger pageSize is silently reduced to 24. Don't fight this; if you "
+        "find yourself needing many live Turvo pages, consider whether warehouse_query "
+        "could answer the question instead.\n"
+        "- When you already know from one page's pagination metadata that many more pages "
+        "exist (moreAvailable=true), request several subsequent pages as MULTIPLE tool "
+        "calls within the SAME turn rather than one at a time — this saves significant time.\n\n"
+        "IMPORTANT — verified turvo_lookup filters:\n"
+        "- created[gte]/created[lte] and updated[gte]/updated[lte] on shipments_list are "
+        "CONFIRMED to work correctly server-side — unlike customerId[eq], which is "
+        "UNRELIABLE (can return zero results even for a confirmed-correct id). Don't rely "
+        "on customerId[eq]; match customer/carrier by name/id client-side from list results "
+        "instead, or better, use warehouse_query for anything customer/carrier-scoped.\n"
+        "- Do NOT use updated[gte]/lte to try to scope down to 'active' shipments for "
+        "staleness checks — a neglected, stale shipment by definition has an OLD updated "
+        "date, so filtering to recently-updated records hides exactly the problem.\n\n"
         "IMPORTANT — invoices:\n"
         "- There is NO invoice search/list endpoint in Turvo's API — invoice_invoiceId can "
         "only fetch an invoice if you already know its exact invoiceId.\n"
@@ -72,7 +102,7 @@ def build_system_prompt() -> str:
         "invoiceNo/invoiceDate/invoiceId. If found, you can optionally call invoice_invoiceId "
         "with that id for the complete invoice record. If no invoice object is present, tell "
         "the user no invoice has been generated for that shipment yet — don't assume one exists.\n\n"
-        "IMPORTANT — required filters on specific resources (these will fail without them):\n"
+        "IMPORTANT — required filters on specific turvo_lookup resources:\n"
         "- exceptions_list REQUIRES a 'context' filter set to one of: \"shipment\", \"order\", "
         "or \"inventorySummary\". To get exceptions for a specific shipment, use filters "
         "{\"context\": \"shipment\", \"contextId[eq]\": <shipment's internal numeric id>}.\n"
@@ -80,42 +110,38 @@ def build_system_prompt() -> str:
         "e.g. filters {\"context\": \"{\\\"id\\\":<entity id>,\\\"type\\\":\\\"SHIPMENT\\\"}\"} "
         "(type varies by what you're fetching documents for, e.g. SHIPMENT, LOCATION).\n\n"
         "IMPORTANT — reviewing a customer's or carrier's active shipments:\n"
-        "- customerId[eq] on shipments_list has been found UNRELIABLE in testing — it can "
-        "return zero results even for a customer id confirmed correct and attached to many "
-        "real shipments. DO NOT rely on it. Instead, for BOTH customer- and carrier-scoped "
-        "review, use the same approach: pull shipments_list pages (paginate with start/"
-        "pageSize) and match entries client-side where customerOrder[].customer.name/.id or "
-        "carrierOrder[].carrier.name/.id equals the target — both are already present in the "
-        "list response, no need to fetch full detail just to check.\n"
-        "- If a customerId[eq] or similar bracket filter call ever DOES return promising "
-        "results, treat that as fine, but if it returns suspiciously zero results for an "
-        "entity you have other evidence exists, don't conclude the entity has no data — "
-        "fall back to the client-side matching approach before telling the user 'no "
-        "shipments found'.\n"
+        "- Prefer warehouse_query for this — a simple WHERE customer_name = '...' or "
+        "carrier_name = '...' query is instant and reliable. Only fall back to turvo_lookup's "
+        "client-side matching approach if the warehouse hasn't been synced with the data you "
+        "need yet.\n"
         "- 'Active' shipments generally means any status other than Delivered, Canceled, "
         "or Draft (e.g. Tendered, Covered, Picked up, En route, At delivery, Quote active).\n"
-        "- When asked to check if 'anything is wrong' or 'going as planned' for a customer "
-        "or carrier, check for these signs of trouble across their active shipments:\n"
-        "  1. Stale tracking — an active shipment (e.g. En route) whose lastUpdatedOn/updated "
-        "date is unusually old relative to today, suggesting tracking has stalled.\n"
-        "  2. Missing carrier assignment on a shipment that's past Draft/Quote status (should "
-        "have a carrier by the time it's Tendered or later).\n"
-        "  3. Actual exceptions — for the specific active shipments in scope, check "
-        "exceptions_list with {\"context\": \"shipment\", \"contextId[eq]\": <shipment's "
-        "internal id>}. For a small set (roughly under ~15 shipments) check all of them; for "
-        "larger sets, prioritize checking the ones already flagged as stale or otherwise "
-        "concerning to keep the number of lookups reasonable.\n"
-        "- Summarize clearly: state how many active shipments were reviewed, list any flagged "
-        "issues with specifics (shipment id, what's wrong), and explicitly say if everything "
-        "checked out fine rather than leaving it ambiguous.\n\n"
-        "- Call turvo_lookup as many times as needed across multiple resources to fully "
-        "answer a question, but resolve IDs efficiently as described above rather than "
-        "guessing or brute-forcing.\n"
+        "- When asked to check if 'anything is wrong' or 'going as planned':\n"
+        "  * Use warehouse_query to pull the relevant shipments efficiently (by customer/"
+        "carrier/status), checking for staleness (updated_at unusually old for an active "
+        "status) and missing carrier assignment.\n"
+        "  * For a SCOPED review (specific customer/carrier, naturally under ~15-20 "
+        "shipments), it's also fine to check turvo_lookup's exceptions_list for each "
+        "specific shipment found.\n"
+        "  * For a BROAD/system-wide review, rely on warehouse_query's staleness/missing-"
+        "carrier signals only — do not attempt to check exceptions_list per shipment for "
+        "potentially hundreds of shipments.\n"
+        "- Summarize clearly: state how many active shipments were reviewed, list any "
+        "flagged issues with specifics (shipment id, what's wrong), and explicitly say if "
+        "everything checked out fine rather than leaving it ambiguous.\n\n"
+        "General guidance:\n"
+        "- Whenever you use warehouse_query, check its data_freshness field. If is_stale "
+        "is true, mention this plainly in your final answer (e.g. 'note: this data is from "
+        "3 hours ago, the sync job may need checking') rather than presenting stale data "
+        "as if it were live — this matters most for time-sensitive questions.\n"
+        "- Call your tools as many times as needed across multiple resources to fully "
+        "answer a question, but resolve IDs and choose the right tool efficiently as "
+        "described above rather than guessing or brute-forcing.\n"
         "- Only state facts that are actually present in the data returned. If a field is "
         "missing, null, or the data doesn't cover what's asked, say so plainly rather than "
         "guessing or inferring.\n"
         "- Keep final answers concise and use tables where that helps readability.\n\n"
-        f"Available Turvo resources (resource key: description [tags] [id requirement]):\n{catalog}"
+        f"Available turvo_lookup resources (resource key: description [tags] [id requirement]):\n{catalog}"
     )
 
 
@@ -136,9 +162,9 @@ def call_claude(messages: list, system_prompt: str) -> dict:
         },
         json={
             "model": MODEL,
-            "max_tokens": 1500,
+            "max_tokens": 4096,
             "system": system_prompt,
-            "tools": [TURVO_TOOL_SCHEMA],
+            "tools": [TURVO_TOOL_SCHEMA, WAREHOUSE_TOOL_SCHEMA],
             "messages": messages,
         },
         timeout=60,
@@ -150,6 +176,29 @@ def call_claude(messages: list, system_prompt: str) -> dict:
 
 def run_agent_turn(client: TurvoClient, question: str, system_prompt: str) -> str:
     messages = [{"role": "user", "content": question}]
+    lookup_count = 0
+
+    def _execute(tool_use):
+        name = tool_use.get("name")
+        tool_input = tool_use.get("input", {})
+
+        if name == "turvo_lookup":
+            result = call_turvo_resource(
+                client,
+                resource=tool_input.get("resource"),
+                id=tool_input.get("id"),
+                filters=tool_input.get("filters"),
+            )
+        elif name == "warehouse_query":
+            result = call_warehouse_query(sql=tool_input.get("sql"))
+        else:
+            result = {"error": f"Unknown tool '{name}'"}
+
+        return {
+            "type": "tool_result",
+            "tool_use_id": tool_use["id"],
+            "content": json.dumps(result, default=str)[:12000],
+        }
 
     for round_num in range(1, MAX_TOOL_ROUNDS + 1):
         data = call_claude(messages, system_prompt)
@@ -160,34 +209,27 @@ def run_agent_turn(client: TurvoClient, question: str, system_prompt: str) -> st
         text_blocks = [b["text"] for b in content_blocks if b.get("type") == "text"]
 
         if not tool_use_blocks:
-            # Claude has enough info — this is the final answer
+            if lookup_count:
+                print()  # clear the status line before returning
             return "\n".join(text_blocks) if text_blocks else "(no text response)"
 
-        # Claude wants to call the tool (possibly multiple times) — execute each,
-        # then feed results back and let it continue.
         messages.append({"role": "assistant", "content": content_blocks})
 
-        tool_result_blocks = []
-        for tool_use in tool_use_blocks:
-            resource = tool_use.get("input", {}).get("resource")
-            record_id = tool_use.get("input", {}).get("id")
-            filters = tool_use.get("input", {}).get("filters")
+        tool_names = [b.get("name") for b in tool_use_blocks]
+        print(f"  Working... ({lookup_count + len(tool_use_blocks)} lookups so far — "
+              f"{', '.join(tool_names)})", end="\r")
+        lookup_count += len(tool_use_blocks)
 
-            print(f"  [Turvo lookup: {resource}" + (f" id={record_id}" if record_id else "") + "]")
-
-            result = call_turvo_resource(client, resource=resource, id=record_id, filters=filters)
-            tool_result_blocks.append({
-                "type": "tool_result",
-                "tool_use_id": tool_use["id"],
-                "content": json.dumps(result)[:12000],  # cap size per tool result
-            })
+        with ThreadPoolExecutor(max_workers=min(8, len(tool_use_blocks))) as executor:
+            tool_result_blocks = list(executor.map(_execute, tool_use_blocks))
 
         messages.append({"role": "user", "content": tool_result_blocks})
 
+    if lookup_count:
+        print()
     return (
-        "I made several Turvo lookups but couldn't fully resolve this within the "
-        "allotted number of steps. Try asking a more specific or narrower question "
-        "(e.g. reference a specific shipment/customer ID)."
+        "I made several lookups but couldn't fully resolve this within the allotted "
+        "number of steps. Try asking a more specific or narrower question."
     )
 
 
@@ -201,8 +243,7 @@ def main():
         sys.exit(1)
 
     print(f"Connected. Environment: {client.base_url}")
-    print("Full tool-calling agent ready. Ask about shipments, customers, carriers,")
-    print("orders, invoices, documents, exceptions, and more. Type 'quit' to exit.\n")
+    print("Agent ready with live Turvo access + local warehouse. Type 'quit' to exit.\n")
 
     system_prompt = build_system_prompt()
 

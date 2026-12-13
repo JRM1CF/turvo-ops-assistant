@@ -1,20 +1,20 @@
 """
 Generic Turvo tool dispatcher for Claude tool-use.
 
-Exposes every endpoint in turvo_endpoints_registry.py (all 47 read-only Turvo
-endpoints) as a single callable surface, so Claude can look up any resource by
+Exposes the approved read-only Turvo endpoints (turvo_endpoints_registry.py,
+minus turvo_client.BLOCKED_ENDPOINTS) as a single callable surface, so Claude can look up any resource by
 name rather than us pre-guessing which fields matter.
 
 Because this reads directly from the registry, re-running build_registry.py
 after a future Turvo spec update automatically makes new read endpoints
 available here too — no code changes needed, as long as the new endpoints are
-still GET-only (build_registry.py only ever extracts GET operations, so this
-stays read-only by construction).
+still GET-only. Every request also passes through the gatekeeper in
+turvo_client.py, which refuses anything that isn't an approved lookup.
 """
 
 import re
-from turvo_endpoints_registry import READ_ENDPOINTS
-from turvo_client import TurvoClient, TurvoAPIError
+from turvo_client import TurvoClient, TurvoAPIError, ReadOnlyViolation
+from turvo_client import ALLOWED_ENDPOINTS as READ_ENDPOINTS   # approved lookups only
 
 PLACEHOLDER_RE = re.compile(r"\{(\w+)\}")
 
@@ -34,6 +34,9 @@ def build_resource_catalog() -> str:
         lines.append(f"- {key}: {meta['summary']} ({meta['tags']}) [{needs_id}]")
     return "\n".join(lines)
 
+
+DEFAULT_LIST_PAGE_SIZE = 24  # Turvo's confirmed hard cap — requesting more silently
+                              # gets capped to exactly 24 regardless, confirmed via testing
 
 def call_turvo_resource(client: TurvoClient, resource: str, id: str = None, filters: dict = None):
     """
@@ -57,9 +60,16 @@ def call_turvo_resource(client: TurvoClient, resource: str, id: str = None, filt
             }
         path = PLACEHOLDER_RE.sub(str(id), path, count=1)
 
+    filters = dict(filters or {})
+    # For list-style endpoints, default to a large page size unless the caller
+    # (or the LLM) explicitly specified one — cuts down round trips for
+    # broad/paginated questions without depending on the model remembering to ask.
+    if resource.endswith("_list") and "pageSize" not in filters:
+        filters["pageSize"] = DEFAULT_LIST_PAGE_SIZE
+
     try:
         return client.get(path, **(filters or {}))
-    except TurvoAPIError as e:
+    except (TurvoAPIError, ReadOnlyViolation) as e:
         return {"error": str(e)}
 
 
